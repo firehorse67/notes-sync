@@ -5,7 +5,9 @@ import zipfile
 import tempfile
 import threading
 from gi.repository import GObject, Gio, GLib
-from .config import ensure_notes_dir
+from datetime import datetime
+from .config import ensure_notes_dir, BACKUP_DIR, RCLONE_REMOTE
+from . import drive_sync
 from . import note_format as nf
 
 class FileManager(GObject.Object):
@@ -39,6 +41,11 @@ class FileManager(GObject.Object):
         self._ext_change_timer_id = None         # debounce CHANGES_DONE_HINT events
         
         self._index_in_progress = False
+
+        self._known_disk = {}                    # path -> (mtime, body) as this app last read or wrote it
+        self._save_lock = threading.Lock()       # one save at a time
+        self.last_sync_error = ""
+        self.last_import_summary = ""
         
         # Dual monitors: 
         # 1. Root monitor for tracking notebooks (subdirs)
@@ -361,6 +368,22 @@ class FileManager(GObject.Object):
             print(f"Error deleting note: {e}")
             return False
 
+    def _remap_paths(self, old, new):
+        """Carry the open note and cached tags/text over when a note or notebook folder is renamed."""
+        def moved(p):
+            if p == old:
+                return new
+            if p and p.startswith(old + os.sep):
+                return new + p[len(old):]
+            return None
+
+        for cache in (self._metadata_cache, self._cached_front_matter, self._content_index, self._known_disk):
+            for p in list(cache):
+                target = moved(p)
+                if target:
+                    cache[target] = cache.pop(p)
+        self.active_file_path = moved(self.active_file_path) or self.active_file_path
+
     def rename_note(self, path, new_title):
         """Rename note file."""
         if not path or not os.path.exists(path):
@@ -381,9 +404,7 @@ class FileManager(GObject.Object):
             
         try:
             os.rename(path, new_path)
-            if self.active_file_path == path:
-                self.active_file_path = new_path
-                self.active_file_mtime = os.path.getmtime(new_path)
+            self._remap_paths(path, new_path)
             self.emit('files-changed')
             return new_path
         except OSError as e:
@@ -397,6 +418,7 @@ class FileManager(GObject.Object):
             
         self.cancel_autosave_timer()
         self.active_file_path = path
+        self.dirty = False
         
         # Cache-First: try instant load from cache if fresh
         cached_content = self._content_index.get(path)
@@ -409,12 +431,8 @@ class FileManager(GObject.Object):
                     self.active_file_mtime = disk_mtime
                     self.dirty = False
                     
-                    # Ensure front matter is cached
-                    if path not in self._cached_front_matter:
-                        # Parse it if not present
-                        pass
-                    
                     body = cached_content['text']
+                    self._known_disk[path] = (disk_mtime, body)
                     self.emit('file-loaded', path, body)
                     self.emit('save-status-changed', 'saved')
                     return True
@@ -434,6 +452,7 @@ class FileManager(GObject.Object):
                         self.active_file_mtime = mtime
                         self.dirty = False
                         self._cached_front_matter[path] = fm
+                        self._known_disk[path] = (mtime, body)
                         # Update content cache with original case body
                         self._content_index[path] = {'mtime': mtime, 'text': body}
                         self.emit('file-loaded', path, body)
@@ -447,8 +466,27 @@ class FileManager(GObject.Object):
         threading.Thread(target=run_load, daemon=True).start()
         return True
 
-    def save_active_file(self, content, on_complete=None, get_content_func=None):
-        """Save content asynchronously to disk, preserving front matter."""
+    def _backup_file(self, path):
+        """Copy a note aside before it is replaced. Raises OSError if that fails."""
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        dest = os.path.join(os.path.expanduser(BACKUP_DIR), stamp, os.path.relpath(path, self.notes_dir))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copy2(path, dest)
+        return dest
+
+    def _changed_elsewhere(self, path, body, mtime):
+        """True if the text on disk isn't what this app last read or wrote."""
+        known = self._known_disk.get(path)
+        if known is None or known[0] == mtime:
+            return False
+        return known[1].rstrip("\n") != body.rstrip("\n")
+
+    def save_active_file(self, content, on_complete=None, get_content_func=None, force=False):
+        """Save content asynchronously to disk, preserving front matter.
+
+        If the note's text was changed outside the app (sync, import), an ordinary save stops
+        and reports the conflict. force=True saves anyway, after backing up the other version.
+        """
         if not self.active_file_path:
             if on_complete:
                 on_complete(False)
@@ -461,31 +499,46 @@ class FileManager(GObject.Object):
         
         def run_save():
             success = False
-            new_mtime = self.active_file_mtime
-            try:
-                cached_fm = self._cached_front_matter.get(file_path)
-                front_matter = cached_fm if cached_fm is not None else "---\ntags: []\n---\n"
-                full_content = front_matter + content
-                
-                # Atomic save
-                temp_fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(file_path), prefix=".tmp_")
+            conflict = False
+            new_mtime = 0
+            with self._save_lock:
                 try:
-                    with os.fdopen(temp_fd, 'w', encoding='utf-8') as f:
-                        f.write(full_content)
-                    os.replace(temp_path, file_path)
-                    success = True
-                except Exception as e:
-                    if os.path.exists(temp_path):
-                        os.remove(temp_path)
-                    raise e
-                
-                new_mtime = os.path.getmtime(file_path)
-            except OSError as e:
-                print(f"Error saving note: {e}")
+                    # Tags and pins may have changed on disk, so take front matter from there
+                    front_matter = self._cached_front_matter.get(file_path)
+                    if os.path.exists(file_path):
+                        disk_mtime = os.path.getmtime(file_path)
+                        with open(file_path, "r", encoding="utf-8") as f:
+                            front_matter, disk_body = self._split_front_matter(f.read())
+                        conflict = self._changed_elsewhere(file_path, disk_body, disk_mtime)
+                        if conflict and force:
+                            self._backup_file(file_path)
+                            conflict = False
+                    if front_matter is None:
+                        front_matter = "---\ntags: []\n---\n"
+
+                    if not conflict:
+                        # Atomic save
+                        temp_fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(file_path), prefix=".tmp_")
+                        try:
+                            with os.fdopen(temp_fd, 'w', encoding='utf-8') as f:
+                                f.write(front_matter + content)
+                            new_mtime = os.path.getmtime(temp_path)
+                            os.replace(temp_path, file_path)
+                        except Exception:
+                            if os.path.exists(temp_path):
+                                os.remove(temp_path)
+                            raise
+                        success = True
+                        new_mtime = os.path.getmtime(file_path)
+                        self._known_disk[file_path] = (new_mtime, content)
+                        self._cached_front_matter[file_path] = front_matter
+                except (OSError, UnicodeError) as e:
+                    print(f"Error saving note: {e}")
 
             def on_main_thread():
                 if self.active_file_path == file_path:
                     if success:
+                        self.active_file_mtime = new_mtime
                         self._content_index[file_path] = {'mtime': new_mtime, 'text': content}
                         current_content = get_content_func() if get_content_func else content
                         if current_content == content:
@@ -498,6 +551,8 @@ class FileManager(GObject.Object):
                         self.emit('note-saved', file_path, new_title, new_mtime)
                     else:
                         self.emit('save-status-changed', 'unsaved')
+                        if conflict:
+                            self.emit('external-change-detected', True)
 
                 if on_complete:
                     on_complete(success)
@@ -505,7 +560,8 @@ class FileManager(GObject.Object):
 
             GLib.idle_add(on_main_thread)
             
-        threading.Thread(target=run_save, daemon=True).start()
+        # Not a daemon thread: quitting the app must not cut a save short
+        threading.Thread(target=run_save).start()
         return True
 
     def handle_content_changed(self, get_content_func):
@@ -585,6 +641,11 @@ class FileManager(GObject.Object):
         if os.path.basename(path).startswith('.tmp_'):
             return
 
+        # Sync tools replace files by renaming, so any event on the open note counts.
+        # Same principle as below: only queue a check if none is already pending.
+        if path == self.active_file_path and event_type != Gio.FileMonitorEvent.DELETED:
+            self._schedule_external_check()
+
         if event_type in (Gio.FileMonitorEvent.CREATED,
                            Gio.FileMonitorEvent.DELETED,
                            Gio.FileMonitorEvent.MOVED,
@@ -599,52 +660,42 @@ class FileManager(GObject.Object):
             if self._files_changed_debounce_id is None:
                 self._schedule_files_changed()
 
-        elif path == self.active_file_path and event_type == Gio.FileMonitorEvent.CHANGES_DONE_HINT:
-            # Same principle: only queue a check if none is already pending.
-            if self._ext_change_timer_id is None:
-                if not os.path.exists(path):
-                    return
-                try:
-                    new_mtime = os.path.getmtime(path)
-                except OSError:
-                    return
-                if new_mtime > self.active_file_mtime:
-                    self._ext_change_timer_id = GLib.timeout_add(
-                        100, self._check_external_change_deferred, path
-                    )
+    def _schedule_external_check(self):
+        if self._ext_change_timer_id is None:
+            self._ext_change_timer_id = GLib.timeout_add(100, self._check_external_change_deferred)
 
-    def _check_external_change_deferred(self, path):
-        """Called once per debounce window — reads file and triggers reload if needed."""
+    def _check_external_change_deferred(self):
+        """Called once per debounce window — reloads the open note if its text changed on disk."""
+        if self._save_lock.locked():
+            return GLib.SOURCE_CONTINUE  # our own save is in progress; look again shortly
         self._ext_change_timer_id = None
-        if path != self.active_file_path:
-            return GLib.SOURCE_REMOVE
-        if not os.path.exists(path):
-            return GLib.SOURCE_REMOVE
-        try:
-            # Re-read mtime fresh — we may have skipped intermediate events.
-            current_mtime = os.path.getmtime(path)
-        except OSError:
-            return GLib.SOURCE_REMOVE
-        if current_mtime <= self.active_file_mtime:
+        path = self.active_file_path
+        if not path:
             return GLib.SOURCE_REMOVE
         try:
+            mtime = os.path.getmtime(path)
+            known = self._known_disk.get(path)
+            # known is None while the note is still loading
+            if known is None or known[0] == mtime:
+                return GLib.SOURCE_REMOVE
             with open(path, "r", encoding="utf-8") as f:
-                disk_content = f.read()
-        except OSError:
+                fm, body = self._split_front_matter(f.read())
+        except (OSError, UnicodeError):
             return GLib.SOURCE_REMOVE
-        self._check_external_change(current_mtime, disk_content)
-        return GLib.SOURCE_REMOVE
 
-    def _check_external_change(self, new_mtime, disk_content):
-        if not self.active_file_path:
-            return
-            
-        if not self.dirty:
-            self.active_file_mtime = new_mtime
-            _, body = self._split_front_matter(disk_content)
-            self.emit('file-loaded', self.active_file_path, body)
-        else:
+        changed = self._changed_elsewhere(path, body, mtime)
+        if changed and self.dirty:
             self.emit('external-change-detected', True)
+            return GLib.SOURCE_REMOVE
+
+        self._cached_front_matter[path] = fm
+        self._known_disk[path] = (mtime, body)
+        self.active_file_mtime = mtime
+        if changed:
+            self._content_index[path] = {'mtime': mtime, 'text': body}
+            self.emit('file-loaded', path, body)
+            self.emit('external-change-detected', False)
+        return GLib.SOURCE_REMOVE
 
     def _ensure_markdown_tips_note(self):
         path = os.path.join(self.notes_dir, "Markdown Tips.md")
@@ -719,6 +770,7 @@ def hello_world():
             
         try:
             os.rename(old_path, new_path)
+            self._remap_paths(old_path, new_path)
             if self.active_notebook == old_name:
                 self.active_notebook = safe_new_name
                 self._update_active_monitor()
@@ -755,9 +807,7 @@ def hello_world():
             
         try:
             os.rename(path, new_path)
-            if self.active_file_path == path:
-                self.active_file_path = new_path
-                self.active_file_mtime = os.path.getmtime(new_path)
+            self._remap_paths(path, new_path)
             self.emit('files-changed')
             return new_path
         except OSError as e:
@@ -963,20 +1013,22 @@ def hello_world():
             return False
 
     def trigger_sync(self):
-        """Run rclone sync in a background thread. Emits sync-status-changed."""
-        import subprocess
-        from .config import RCLONE_SYNC_CMD
+        """Run a two-way Drive sync in a background thread. Emits sync-status-changed."""
         self.emit('sync-status-changed', 'syncing')
 
         def run():
-            try:
-                result = subprocess.run(RCLONE_SYNC_CMD, timeout=120, capture_output=True)
-                status = 'done' if result.returncode == 0 else 'error'
-            except FileNotFoundError:
-                status = 'error'
-            except subprocess.TimeoutExpired:
-                status = 'error'
-            GLib.idle_add(self.emit, 'sync-status-changed', status)
+            ok, message = drive_sync.run_sync(self.notes_dir, RCLONE_REMOTE, os.path.expanduser(BACKUP_DIR))
+
+            def finish():
+                self.last_sync_error = message
+                # Even a failed sync may have brought some notes down
+                self._schedule_external_check()
+                self.build_search_index_async()
+                self.emit('notebooks-changed')
+                self.emit('files-changed')
+                self.emit('sync-status-changed', 'done' if ok else 'error')
+                return GLib.SOURCE_REMOVE
+            GLib.idle_add(finish)
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -1328,6 +1380,7 @@ def hello_world():
         - Array:                  [{title, content, tags, ...}, ...]
         - Single-note dict:       {title, content, tags, ...}
         """
+        self.last_import_summary = ""
         try:
             if os.path.getsize(src_path) > 10 * 1024 * 1024:
                 print(f"Refusing oversized JSON import: {src_path}")
@@ -1455,53 +1508,81 @@ def hello_world():
             print(f"Error exporting to Brief: {e}")
             return False
 
-    def _find_note_by_brief_id(self, brief_id):
+    def _brief_id_index(self):
+        """Map Brief ids to note files.
+
+        A brief_id in the front matter wins. Notes without one are matched by the id that
+        export derives from their path, so importing an export finds the original note.
+        """
+        by_id, by_path = {}, {}
         for path in self._all_note_paths():
             try:
                 with open(path, 'r', encoding='utf-8') as f:
                     fm, _ = nf.split_front_matter(f.read())
-                if fm and nf.parse_front_matter(fm).get('brief_id') == brief_id:
-                    return path
-            except OSError:
+            except (OSError, UnicodeError):
                 continue
-        return None
+            brief_id = nf.parse_front_matter(fm).get('brief_id')
+            if brief_id:
+                by_id.setdefault(brief_id, path)
+            else:
+                rel = os.path.relpath(path, self.notes_dir).replace(os.sep, '/')
+                by_path[nf.stable_brief_id(rel)] = path
+        return {**by_path, **by_id}
 
     def import_brief_payload(self, data, target_notebook=None):
-        """Import a parsed Brief export. Returns the number of notes written.
+        """Import a parsed Brief export. Returns the number of notes handled.
 
-        A note whose brief_id already exists is overwritten in place (matching Brief's own
-        overwrite-by-id import), so re-importing the same export doesn't create duplicates.
+        A note that already exists here is replaced only if the imported copy is newer, and
+        the version it replaces is backed up. last_import_summary describes the result.
         """
+        self.last_import_summary = ""
         try:
             notes = nf.validate_brief_payload(data)
         except ValueError as e:
             print(f"Rejected Brief import: {e}")
             return 0
 
-        count = 0
+        added = updated = unchanged = kept = 0
+        existing = self._brief_id_index()
         for n in notes:
             try:
                 label_nb, title, text, updated_ts = nf.brief_to_note(n)
-                dest = self._find_note_by_brief_id(n['id'])
-                if dest is None:
+                dest = existing.get(n['id'])
+                if dest is not None:
+                    age = (updated_ts or 0) - os.path.getmtime(dest)
+                    if abs(age) <= 1:
+                        unchanged += 1
+                        continue
+                    if age < 0:
+                        kept += 1
+                        continue
+                    self._backup_file(dest)
+                    updated += 1
+                else:
                     nb = self._resolve_notebook(target_notebook) if target_notebook else label_nb
                     target_dir = self.notes_dir if not nb else os.path.join(self.notes_dir, nb)
                     os.makedirs(target_dir, exist_ok=True)
                     dest = self._unique_note_path(target_dir, title)
+                    existing[n['id']] = dest
+                    added += 1
                 with open(dest, 'w', encoding='utf-8') as f:
                     f.write(text)
                 if updated_ts:
                     os.utime(dest, (updated_ts, updated_ts))
-                self._cached_front_matter.pop(dest, None)
-                count += 1
             except Exception as e:
                 print(f"Error importing Brief note {n.get('id')}: {e}")
 
-        if count:
+        parts = [f"{count} {label}" for count, label in (
+            (added, "added"), (updated, "updated"), (unchanged, "unchanged"),
+            (kept, "skipped (newer here)")) if count]
+        self.last_import_summary = "Import: " + ", ".join(parts) if parts else ""
+
+        if added or updated:
+            self._schedule_external_check()
             self.build_search_index_async()
             self.emit('notebooks-changed')
             self.emit('files-changed')
-        return count
+        return added + updated + unchanged + kept
 
     def import_notebook_from_zip(self, src_path):
         """Extract a ZIP archive of markdown files and merge into active notebook or workspace."""
@@ -1550,6 +1631,7 @@ def hello_world():
 
     def import_project_from_json(self, src_path):
         """Restore notebooks and notes from a JSON project backup, interchange or Brief file."""
+        self.last_import_summary = ""
         try:
             if os.path.getsize(src_path) > 50 * 1024 * 1024:
                 print(f"Refusing oversized project JSON import: {src_path}")
