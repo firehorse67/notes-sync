@@ -5,7 +5,7 @@ from gi.repository import Gtk, Adw, Gio, GLib, GObject, Gdk
 from .sidebar import SidebarView
 from .editor import MarkdownEditor
 from .config import load_local_config, save_local_config
-from .ai_helper import call_gemini_api, call_deepseek_api, call_deepseek_api_streaming, DEFAULT_GEMINI_MODEL
+from .ai_helper import stream_gemini, DEFAULT_GEMINI_MODEL
 import os
 import threading
 
@@ -39,11 +39,6 @@ class SettingsDialog(Adw.PreferencesWindow):
         self.gemini_model_row.set_text(self.config.get("gemini_model", ""))
         group.add(self.gemini_model_row)
         
-        # DeepSeek API Key Row
-        self.deepseek_key_row = Adw.PasswordEntryRow(title="DeepSeek API Key")
-        self.deepseek_key_row.set_text(self.config.get("deepseek_api_key", ""))
-        group.add(self.deepseek_key_row)
-        
         self.connect("close-request", self._on_close_request)
         
     def _on_close_request(self, window):
@@ -52,7 +47,6 @@ class SettingsDialog(Adw.PreferencesWindow):
         self.config["ai_provider"] = "Enabled" if is_active else "Disabled"
         self.config["gemini_api_key"] = self.gemini_key_row.get_text().strip()
         self.config["gemini_model"] = self.gemini_model_row.get_text().strip()
-        self.config["deepseek_api_key"] = self.deepseek_key_row.get_text().strip()
         
         save_local_config(self.config)
         return False
@@ -250,7 +244,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         # External modification banner
         self.banner = Adw.Banner()
-        self.banner.set_title("This note has been modified externally.")
+        self.banner.set_title("This note changed outside the app. Reload it, or press Ctrl+S to keep your version.")
         self.banner.set_button_label("Reload")
         self.banner.connect("button-clicked", self._on_reload_banner_clicked)
         content_box.append(self.banner)
@@ -290,6 +284,8 @@ class MainWindow(Adw.ApplicationWindow):
         # Hide controls when no note is loaded
         self._set_editor_controls_visible(False)
         
+        self.connect("close-request", self._on_window_close)
+
         # --- File Manager Listeners ---
         self.file_manager.connect("files-changed", self._on_files_changed)
         self.file_manager.connect("file-loaded", self._on_file_loaded)
@@ -460,7 +456,18 @@ class MainWindow(Adw.ApplicationWindow):
                     self._show_toast("Note saved")
                     self.banner.set_revealed(False)
                     self.sidebar.populate()
-            self.file_manager.save_active_file(content, on_complete=on_done, get_content_func=self.editor.get_content)
+            self.file_manager.save_active_file(content, on_complete=on_done,
+                                               get_content_func=self.editor.get_content, force=True)
+
+    def _flush_unsaved(self):
+        """Save pending typing before the note is closed (skipped when auto-save is off)."""
+        fm = self.file_manager
+        if fm.active_file_path and fm.dirty and fm.auto_save_enabled:
+            fm.save_active_file(self.editor.get_content(), force=True)
+
+    def _on_window_close(self, window):
+        self._flush_unsaved()
+        return False
 
     def _show_toast(self, text):
         toast = Adw.Toast.new(text)
@@ -470,6 +477,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_note_selected(self, sidebar, file_path):
         self.banner.set_revealed(False)
         if file_path and file_path != self.file_manager.active_file_path:
+            self._flush_unsaved()
             self.editor.set_content("Loading note...", file_path)
             self.editor.set_editable(False)
             self._set_editor_controls_visible(False)
@@ -571,6 +579,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_notebook_changed(self, sidebar, notebook_name):
         """Fires when the active notebook is changed in the sidebar."""
+        self._flush_unsaved()
         # Unload active note since it belongs to the previous notebook
         self.stack.set_visible_child_name("empty")
         self.content_page.set_title("")
@@ -719,7 +728,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._show_toast("Sync complete")
         elif status == 'error':
             self.sync_button.set_sensitive(True)
-            self._show_toast("Sync failed — check rclone config")
+            self._show_toast(f"Sync failed: {self.file_manager.last_sync_error}")
 
     def _on_rename_tag_global(self, sidebar, old_tag, new_tag):
         if self.file_manager.rename_tag_globally(old_tag, new_tag):
@@ -845,7 +854,7 @@ class MainWindow(Adw.ApplicationWindow):
                 src = dialog.get_file().get_path()
                 target_nb = self.file_manager.active_notebook
                 if self.file_manager.import_note_from_json(src, target_nb):
-                    self._show_toast("Note imported successfully")
+                    self._show_toast(self.file_manager.last_import_summary or "Note imported successfully")
                     self.sidebar.populate()
                 else:
                     self._show_toast("Failed to import note")
@@ -941,7 +950,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.attachment_box.set_margin_bottom(6)
         self.attachment_box.set_visible(False)
         
-        self.attachment_checkbox = Gtk.CheckButton(label="Ask Gemini about active PDF")
+        self.attachment_checkbox = Gtk.CheckButton(label="Include active PDF")
         self.attachment_checkbox.set_active(False)
         self.attachment_box.append(self.attachment_checkbox)
         
@@ -1029,7 +1038,7 @@ class MainWindow(Adw.ApplicationWindow):
                     break
         
         if has_pdf:
-            self.attachment_checkbox.set_label(f"Ask Gemini about '{pdf_name}'")
+            self.attachment_checkbox.set_label(f"Include '{pdf_name}'")
             self.attachment_checkbox.set_active(False)
             self.attachment_box.set_visible(True)
         else:
@@ -1053,17 +1062,13 @@ class MainWindow(Adw.ApplicationWindow):
         ai_enabled = config.get("ai_enabled", True) and (config.get("ai_provider", "Disabled") != "Disabled")
 
         # Resolve PDF path on the main thread while editor state is accessible
-        use_gemini = self.attachment_checkbox.get_active()
         pdf_path = None
-        if use_gemini and self.file_manager.active_file_path and hasattr(self.editor, "_attachments"):
+        if self.attachment_checkbox.get_active() and self.file_manager.active_file_path and hasattr(self.editor, "_attachments"):
             for att in self.editor._attachments:
                 if att.get("src", "").lower().endswith(".pdf"):
                     note_dir = os.path.dirname(self.file_manager.active_file_path)
                     pdf_path = os.path.join(note_dir, att["src"])
                     break
-        # Fall back to DeepSeek if Gemini was requested but no PDF is available
-        if use_gemini and not pdf_path:
-            use_gemini = False
 
         # Read active note content on the main thread (editor is not thread-safe)
         active_content = None
@@ -1072,13 +1077,13 @@ class MainWindow(Adw.ApplicationWindow):
 
         thread = threading.Thread(
             target=self._ai_query_worker,
-            args=(prompt, use_gemini, pdf_path, thinking_bubble_box, ai_enabled,
+            args=(prompt, pdf_path, thinking_bubble_box, ai_enabled,
                   self.file_manager.notes_dir, self.file_manager.active_file_path, active_content)
         )
         thread.daemon = True
         thread.start()
 
-    def _ai_query_worker(self, prompt, use_gemini, pdf_path, thinking_bubble_box, ai_enabled,
+    def _ai_query_worker(self, prompt, pdf_path, thinking_bubble_box, ai_enabled,
                           notes_dir, active_file_path, active_content):
         config = load_local_config()
 
@@ -1153,28 +1158,19 @@ class MainWindow(Adw.ApplicationWindow):
             if not ai_enabled:
                 raise ValueError("AI Assistant is disabled in Settings.")
 
-            if use_gemini:
-                api_key = config.get("gemini_api_key", "").strip()
-                if not api_key:
-                    raise ValueError("Gemini API key is not configured in Settings.")
-                response_text = call_gemini_api(api_key, prompt, pdf_path=pdf_path, workspace_info=workspace_info,
-                                                model=config.get("gemini_model") or None)
-            else:
-                api_key = config.get("deepseek_api_key", "").strip()
-                if not api_key:
-                    raise ValueError("DeepSeek API key is not configured in Settings.")
-                # Stream tokens to the label as they arrive so the response feels instant.
-                def on_chunk(chunk):
-                    nonlocal response_text
-                    response_text += chunk
-                    snapshot = response_text
-                    GLib.idle_add(lambda t=snapshot: set_label(t))
-                call_deepseek_api_streaming(
-                    api_key, prompt,
-                    note_content=active_content,
-                    workspace_info=workspace_info,
-                    on_chunk=on_chunk
-                )
+            api_key = config.get("gemini_api_key", "").strip()
+            if not api_key:
+                raise ValueError("Gemini API key is not configured in Settings.")
+
+            # Show text as it arrives so the response feels instant.
+            def on_chunk(chunk):
+                nonlocal response_text
+                response_text += chunk
+                GLib.idle_add(set_label, response_text)
+
+            stream_gemini(api_key, prompt, pdf_path=pdf_path, note_content=active_content,
+                          workspace_info=workspace_info, model=config.get("gemini_model"),
+                          on_chunk=on_chunk)
         except Exception as e:
             response_text = f"Error: {e}"
 
