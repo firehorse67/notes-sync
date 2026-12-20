@@ -18,6 +18,9 @@ def _raise_api_error(response):
         msg = response.json()["error"]["message"]
     except Exception:
         msg = f"HTTP {response.status_code} {response.reason or ''}".strip()
+    if response.status_code in (401, 403):
+        msg += ("\n\nGoogle refused this API key. Create a new one at aistudio.google.com/api-keys and paste it "
+                "into Settings. If a new key is refused too, set up billing for its project there.")
     raise ValueError(f"Gemini: {msg}")
 
 

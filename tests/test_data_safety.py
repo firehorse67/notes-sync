@@ -276,6 +276,8 @@ class GeminiTests(unittest.TestCase):
     def test_errors_are_readable(self):
         with self.assertRaisesRegex(ValueError, "quota"):
             self.ask([], 429, {"error": {"message": "quota"}})
+        with self.assertRaisesRegex(ValueError, "(?s)denied.*aistudio.google.com/api-keys"):
+            self.ask([], 403, {"error": {"message": "denied"}})
         with self.assertRaisesRegex(ValueError, "SAFETY"):
             self.ask([b'data: {"promptFeedback": {"blockReason": "SAFETY"}}'])
 
