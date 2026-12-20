@@ -7,6 +7,18 @@ import re
 import shutil
 from html.parser import HTMLParser
 
+def find_icon(*names):
+    """First of these icons that the desktop's icon theme has, or None. Themes differ in naming."""
+    theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+    return next((n for n in names if theme.has_icon(n)), None)
+
+
+def icon_button(fallback_label, *icon_names):
+    """Toolbar button with the first available icon, or a text label if the theme has none."""
+    name = find_icon(*icon_names)
+    return Gtk.Button.new_from_icon_name(name) if name else Gtk.Button(label=fallback_label)
+
+
 class HTMLToBufferParser(HTMLParser):
     def __init__(self, buffer, editor=None):
         super().__init__()
@@ -194,12 +206,13 @@ class MarkdownEditor(Gtk.Box):
         btn_h3.connect("clicked", lambda b: self.set_line_format("h3"))
         self.toolbar.append(btn_h3)
 
-        btn_bullet = Gtk.Button.new_from_icon_name("format-list-bullet-symbolic")
+        btn_bullet = icon_button("•", "format-list-bullet-symbolic", "format-list-unordered-symbolic",
+                                 "view-list-bullet-symbolic")
         btn_bullet.set_tooltip_text("Bullet List (Ctrl+8)")
         btn_bullet.connect("clicked", lambda b: self.set_line_format("bullet"))
         self.toolbar.append(btn_bullet)
 
-        btn_numbered = Gtk.Button.new_from_icon_name("format-list-ordered-symbolic")
+        btn_numbered = icon_button("1.", "format-list-ordered-symbolic")
         btn_numbered.set_tooltip_text("Numbered List (Ctrl+9)")
         btn_numbered.connect("clicked", lambda b: self.set_line_format("numbered"))
         self.toolbar.append(btn_numbered)
@@ -209,7 +222,7 @@ class MarkdownEditor(Gtk.Box):
         btn_code_block.connect("clicked", lambda b: self.set_line_format("code_block"))
         self.toolbar.append(btn_code_block)
 
-        btn_quote = Gtk.Button.new_from_icon_name("format-text-quote-symbolic")
+        btn_quote = icon_button("❝", "format-text-quote-symbolic", "format-text-blockquote-symbolic")
         btn_quote.set_tooltip_text("Blockquote")
         btn_quote.connect("clicked", lambda b: self.set_line_format("blockquote"))
         self.toolbar.append(btn_quote)
@@ -950,7 +963,10 @@ class MarkdownEditor(Gtk.Box):
         else:
             icon_name = "document-x-generic-symbolic"
 
-        pill.append(Gtk.Image.new_from_icon_name(icon_name))
+        pdf_names = ("application-pdf-symbolic", "application-pdf") if ext == 'pdf' else ()
+        icon_name = find_icon(icon_name, *pdf_names, icon_name.removesuffix("-symbolic"),
+                              "text-x-generic", "mail-attachment-symbolic")
+        pill.append(Gtk.Image.new_from_icon_name(icon_name or "mail-attachment-symbolic"))
 
         open_btn = Gtk.Button(label=display_name)
         open_btn.set_has_frame(False)
