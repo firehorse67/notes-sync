@@ -32,7 +32,7 @@ A native Linux WYSIWYG notes application built with Python, GTK4, and Libadwaita
 - Questions are sent to Google along with the open note and your other notes (only the relevant ones in a large workspace)
 - Workspace context (note list + contents) is cached in the background so queries are fast even on a network-mounted drive
 - Responses stream in as they are written
-- The Gemini model can be changed in **Settings** (defaults to `gemini-4-hydrogen`)
+- The Gemini model can be changed in **Settings** (defaults to `gemini-helium`)
 - Enter your API key in **Settings** (gear icon); it is stored locally in `~/.config/notes-sync/config.json` and is never committed to the repository
 
 ### Import / Export

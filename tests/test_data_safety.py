@@ -270,7 +270,7 @@ class GeminiTests(unittest.TestCase):
         text = self.ask([self.event({"text": "hmm", "thought": True}), b"", self.event({"text": "G'"}),
                          self.event({"text": "day"})])
         self.assertEqual((text, self.chunks), ("G'day", ["G'", "day"]))
-        self.assertIn("gemini-4-hydrogen:streamGenerateContent", self.url)
+        self.assertIn("gemini-helium:streamGenerateContent", self.url)
         self.assertNotIn("SECRET", self.url)
 
     def test_errors_are_readable(self):

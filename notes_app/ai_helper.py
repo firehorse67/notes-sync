@@ -1,7 +1,7 @@
 import base64
 import json
 
-DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEMINI_MODEL = "gemini-helium"
 
 _SYSTEM_PROMPT = (
     "You are a helpful notes assistant. You assist the user with editing, writing, and searching notes.\n"
