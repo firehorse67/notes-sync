@@ -1,61 +1,71 @@
 #!/bin/bash
 
-# Safe rclone mount script for Google Drive Notes
+# Mount the Google Drive Notes folder at the local notes path.
+# Never deletes notes: local files are moved aside first, and only files that
+# Drive doesn't have are copied back, once.
 LOCAL_DIR="$HOME/Sync/GoogleDrive/Notes"
-BACKUP_DIR="$HOME/Sync/GoogleDrive/Notes_local_backup"
 REMOTE="gdrive:Notes"
+BACKUP_DIR="$HOME/Sync/GoogleDrive/Notes_local_backup_$(date +%Y%m%d-%H%M%S)-$$"
 
-# Include dotfiles (e.g. .attachments/) in the globs below, and let an
-# empty-directory glob expand to nothing instead of a literal "*".
-shopt -s dotglob nullglob
+shopt -s dotglob nullglob   # include .attachments/; empty globs expand to nothing
 
-echo "=== Google Drive Mount Script ==="
+is_mounted() { findmnt -M "$LOCAL_DIR" >/dev/null 2>&1; }
 
-# 1. Ensure directories exist
-mkdir -p "$LOCAL_DIR"
-mkdir -p "$BACKUP_DIR"
+command -v findmnt >/dev/null || { echo "Error: findmnt (util-linux) is required." >&2; exit 1; }
 
-# 2. Backup local notes to avoid being hidden by the mount.
-#    Abort here rather than proceed to clear $LOCAL_DIR if the backup fails,
-#    so a permissions/disk-space error can't turn into data loss.
-echo "--> Backing up local notes to $BACKUP_DIR..."
+# 1. Already mounted? Leave a working mount alone; only clear a dead one.
+if is_mounted; then
+    if ls "$LOCAL_DIR" >/dev/null 2>&1; then
+        echo "Already mounted at $LOCAL_DIR. Nothing to do."
+        exit 0
+    fi
+    echo "--> Clearing a dead mount..."
+    fusermount3 -uz "$LOCAL_DIR"
+    if is_mounted; then
+        echo "Error: could not unmount $LOCAL_DIR. Nothing was changed." >&2
+        exit 1
+    fi
+fi
+
+mkdir -p "$LOCAL_DIR" || exit 1
+
+# 2. Move local notes aside so the mount point is empty
 local_entries=("$LOCAL_DIR"/*)
-if [ "${#local_entries[@]}" -eq 0 ]; then
-    echo "No local notes found to backup."
-elif ! cp -R "$LOCAL_DIR"/* "$BACKUP_DIR/"; then
-    echo "Error: Failed to back up local notes to $BACKUP_DIR. Aborting without touching $LOCAL_DIR." >&2
+if [ "${#local_entries[@]}" -gt 0 ]; then
+    echo "--> Moving local notes to $BACKUP_DIR..."
+    mkdir "$BACKUP_DIR" || exit 1
+    if ! mv -n "${local_entries[@]}" "$BACKUP_DIR/"; then
+        echo "Error: could not move local notes aside. Putting them back." >&2
+        moved=("$BACKUP_DIR"/*)
+        [ "${#moved[@]}" -gt 0 ] && mv -n "${moved[@]}" "$LOCAL_DIR/"
+        exit 1
+    fi
+fi
+
+# 3. Mount
+echo "--> Mounting $REMOTE..."
+rclone mount "$REMOTE" "$LOCAL_DIR" --vfs-cache-mode writes --daemon
+status=$?
+sleep 2
+if [ "$status" -ne 0 ] || ! is_mounted; then
+    echo "Error: failed to mount $REMOTE." >&2
+    if [ -d "$BACKUP_DIR" ] && ! is_mounted; then
+        echo "--> Putting local notes back..." >&2
+        mv -n "$BACKUP_DIR"/* "$LOCAL_DIR/" && rmdir "$BACKUP_DIR"
+    fi
     exit 1
 fi
 
-# 3. Clean local directory (so mount doesn't complain about non-empty directory)
-echo "--> Ensuring any old mount is unmounted..."
-fusermount3 -u "$LOCAL_DIR" 2>/dev/null || true
-echo "--> Clearing local directory before mounting..."
-rm -rf "$LOCAL_DIR"/*
-
-# 4. Perform the mount
-echo "--> Mounting $REMOTE to $LOCAL_DIR in daemon background mode..."
-rclone mount "$REMOTE" "$LOCAL_DIR" --vfs-cache-mode writes --daemon
-
-if [ $? -eq 0 ]; then
-    echo "--> Mount successful. Waiting 2 seconds for filesystem to initialize..."
-    sleep 2
-
-    # 5. Restore local backup files into the mount (which uploads them to Google Drive)
-    echo "--> Merging local notes back into the mounted Google Drive folder..."
-    backup_entries=("$BACKUP_DIR"/*)
-    if [ "${#backup_entries[@]}" -gt 0 ]; then
-        cp -R "$BACKUP_DIR"/* "$LOCAL_DIR/"
-        echo "--> Local notes restored and syncing."
-    fi
-
-    # 6. Verify contents
-    echo "--> Current directory contents:"
-    ls -la "$LOCAL_DIR"
-
-    echo ""
-    echo "Success! Your local notes and remote Google Drive notes are now merged in $LOCAL_DIR."
-    echo "Any edits in the app will now sync automatically to Google Drive."
-else
-    echo "Error: Failed to mount Google Drive remote."
+# 4. Add only what Drive doesn't have. Drive's version always wins;
+#    this computer's version stays in the backup folder.
+if [ -d "$BACKUP_DIR" ]; then
+    echo "--> Adding local notes that aren't on Drive yet..."
+    (cd "$BACKUP_DIR" && find . -type f -print0) | while IFS= read -r -d '' f; do
+        if [ ! -e "$LOCAL_DIR/$f" ]; then
+            mkdir -p "$LOCAL_DIR/$(dirname "$f")" && cp -p "$BACKUP_DIR/$f" "$LOCAL_DIR/$f"
+        fi
+    done
+    echo "Your previous local notes are kept in $BACKUP_DIR"
 fi
+
+echo "Success! Edits in $LOCAL_DIR now go straight to Google Drive."

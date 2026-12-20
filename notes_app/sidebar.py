@@ -1023,7 +1023,7 @@ class SidebarView(Gtk.Box):
                 if self.file_manager.import_project_from_json(src):
                     win = self.get_root()
                     if win and hasattr(win, '_show_toast'):
-                        win._show_toast("Project imported successfully")
+                        win._show_toast(self.file_manager.last_import_summary or "Project imported successfully")
                     self.update_notebooks_dropdown()
                     self.populate()
                 else:
